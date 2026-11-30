@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+import time
 from datetime import datetime
 
 import pytz
@@ -77,15 +78,15 @@ def sesiones_nyse(ini, fin):
 # CONFIGURACION
 # =====================================================
 
-# Rango de fechas de SEÑAL (la fecha que saldra en AddPred, es decir,
-# la sesion en la que operara el EA). Formato "YYYY-MM-DD".
-#   - Ambas en None  -> modo normal: solo la proxima sesion (como antes)
-#   - Solo DESDE     -> un unico dia
-#   - DESDE y HASTA  -> todas las sesiones NYSE del rango (inclusive)
-# Tambien se pueden pasar por linea de comandos (tienen prioridad):
-#   python generar_predicciones.py --desde 2026-06-01 --hasta 2026-07-10
+# Modelo:
+#   "nivel"       -> el modelo original: predice el PRECIO de manana
+#   "rendimiento" -> predice el CAMBIO EN % de manana y lo aplica al cierre de hoy
+MODELO = "rendimiento"
+
+# Rango de fechas de SEÑAL. Para las pruebas se para en 2025: 2026 se reserva
+# como test final. Cuando todo este decidido, cambia FECHA_HASTA a "2026-11-02".
 FECHA_DESDE = "2021-01-01"
-FECHA_HASTA = "2026-11-02"
+FECHA_HASTA = "2025-12-31"
 
 TICKERS = {
     "tecnologicas": ['AMD']
@@ -94,6 +95,9 @@ TICKERS = {
 ATR_SL_MULT = 1.2
 RISK_REWARD_BASE = 1.5
 ADX_TREND_THRESHOLD = 25
+
+# Variables del modelo de rendimientos: todas relativas al precio, ninguna en dolares
+FEATURES_RENDIMIENTO = ['RSI', 'ADX', 'Dist_SMA100', 'ATR_pct', 'Ret_1', 'Ret_5', 'Ret_20']
 
 multiplicadores = {
     "AAPL": 1.00042,
@@ -129,12 +133,16 @@ accion_a_cfd = {
 # =====================================================
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--modelo", default=MODELO, choices=["nivel", "rendimiento"])
 parser.add_argument("--desde", default=FECHA_DESDE, help="Fecha de señal inicial YYYY-MM-DD")
 parser.add_argument("--hasta", default=FECHA_HASTA, help="Fecha de señal final YYYY-MM-DD")
 parser.add_argument("--tickers", default=None, help="Lista separada por comas (ej: AMD,AAPL). Sustituye a TICKERS")
-parser.add_argument("--salida", default="predicciones_addpred.txt", help="Archivo con las lineas AddPred")
+parser.add_argument("--salida", default=None, help="Archivo con las lineas AddPred")
 parser.add_argument("--csv", action="store_true", help="Escribe tambien predicciones.csv")
 args, _ = parser.parse_known_args()  # parse_known_args: ignora los argumentos internos de Jupyter
+
+if args.salida is None:
+    args.salida = f"predicciones_{args.modelo}_addpred.txt"
 
 if args.hasta and not args.desde:
     print("ERROR: si indicas --hasta tienes que indicar tambien --desde.")
@@ -150,6 +158,8 @@ if modo_rango and hasta < desde:
 
 if args.tickers:
     TICKERS = {"tecnologicas": [t.strip() for t in args.tickers.split(",") if t.strip()]}
+
+print(f"MODELO: {args.modelo}")
 
 # =====================================================
 # CONTROL MERCADO ABIERTO (solo modo normal)
@@ -202,7 +212,7 @@ def siguiente_sesion(fecha):
 # INDICADORES
 # =====================================================
 
-def add_indicators(df):
+def add_indicators(df, modelo):
 
     df['RSI'] = ta.momentum.RSIIndicator(df['Close'], window=14).rsi()
 
@@ -216,13 +226,69 @@ def add_indicators(df):
         df['High'], df['Low'], df['Close'], window=14
     ).adx()
 
+    # Solo para el modelo de rendimientos. En el modelo "nivel" no se añaden
+    # para que reproduzca exactamente las predicciones originales.
+    if modelo == "rendimiento":
+        df['Dist_SMA100'] = df['Close'] / df['SMA_100'] - 1
+        df['ATR_pct']     = df['ATR'] / df['Close']
+        df['Ret_1']       = df['Close'].pct_change(1)
+        df['Ret_5']       = df['Close'].pct_change(5)
+        df['Ret_20']      = df['Close'].pct_change(20)
+
     return df
 
 # =====================================================
 # PREDICCION
 # =====================================================
 
-def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo, fecha_signal):
+def nuevo_rf():
+    return RandomForestRegressor(
+        n_estimators=300, max_depth=20, min_samples_leaf=2,
+        random_state=42, n_jobs=-1
+    )
+
+def predecir_nivel(train, last_row):
+    """Modelo original: predice el cierre y el ATR de manana en dolares."""
+    X_pred = last_row.drop(['Open', 'High', 'Low', 'Close', 'Volume']).to_frame().T
+
+    dfc = train.copy()
+    dfc['Target'] = dfc['Close'].shift(-1)
+    dfc.dropna(inplace=True)
+    X = dfc.drop(['Open', 'High', 'Low', 'Close', 'Volume', 'Target'], axis=1)
+    model_close = nuevo_rf().fit(X, dfc['Target'])
+    close_pred = float(model_close.predict(X_pred)[0])
+
+    dfv = train.copy()
+    dfv['Target'] = dfv['ATR'].shift(-1)
+    dfv.dropna(inplace=True)
+    Xv = dfv.drop(['Open', 'High', 'Low', 'Close', 'Volume', 'Target'], axis=1)
+    model_vol = nuevo_rf().fit(Xv, dfv['Target'])
+    atr_pred = float(model_vol.predict(X_pred)[0])
+
+    return close_pred, atr_pred
+
+def predecir_rendimiento(train, last_row):
+    """Predice el cambio en % del cierre y el ATR en % del precio, y los
+    convierte a dolares usando el cierre de hoy."""
+    F = FEATURES_RENDIMIENTO
+    X_pred = last_row[F].to_frame().T.astype(float)
+    close_hoy = float(last_row['Close'])
+
+    dfc = train.copy()
+    dfc['Target'] = dfc['Close'].shift(-1) / dfc['Close'] - 1
+    dfc = dfc.dropna(subset=F + ['Target'])
+    model_ret = nuevo_rf().fit(dfc[F], dfc['Target'])
+    ret_pred = float(model_ret.predict(X_pred)[0])
+
+    dfv = train.copy()
+    dfv['Target'] = dfv['ATR'].shift(-1) / dfv['Close']
+    dfv = dfv.dropna(subset=F + ['Target'])
+    model_vol = nuevo_rf().fit(dfv[F], dfv['Target'])
+    atr_pct_pred = float(model_vol.predict(X_pred)[0])
+
+    return close_hoy * (1 + ret_pred), close_hoy * atr_pct_pred
+
+def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo, fecha_signal, modelo):
 
     # Solo se usan datos hasta fecha_idx (sin mirar al futuro)
     df = df_total.iloc[:fecha_idx + 1].copy()
@@ -233,37 +299,10 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo, fecha_signa
     train = df.iloc[:-1]
     last_row = df.iloc[-1]
 
-    X_pred = last_row.drop(['Open', 'High', 'Low', 'Close', 'Volume']).to_frame().T
-
-    # ---------------- MODELO CLOSE ----------------
-    dfc = train.copy()
-    dfc['Target'] = dfc['Close'].shift(-1)
-    dfc.dropna(inplace=True)
-
-    X = dfc.drop(['Open', 'High', 'Low', 'Close', 'Volume', 'Target'], axis=1)
-    y = dfc['Target']
-
-    model_close = RandomForestRegressor(
-        n_estimators=300, max_depth=20, min_samples_leaf=2,
-        random_state=42, n_jobs=-1
-    )
-    model_close.fit(X, y)
-    close_pred = float(model_close.predict(X_pred)[0])
-
-    # ---------------- MODELO ATR ----------------
-    dfv = train.copy()
-    dfv['Target'] = dfv['ATR'].shift(-1)
-    dfv.dropna(inplace=True)
-
-    Xv = dfv.drop(['Open', 'High', 'Low', 'Close', 'Volume', 'Target'], axis=1)
-    yv = dfv['Target']
-
-    model_vol = RandomForestRegressor(
-        n_estimators=300, max_depth=20, min_samples_leaf=2,
-        random_state=42, n_jobs=-1
-    )
-    model_vol.fit(Xv, yv)
-    atr_pred = float(model_vol.predict(X_pred)[0])
+    if modelo == "nivel":
+        close_pred, atr_pred = predecir_nivel(train, last_row)
+    else:
+        close_pred, atr_pred = predecir_rendimiento(train, last_row)
 
     # ---------------- REGIMEN ----------------
     if last_row['ADX'] > ADX_TREND_THRESHOLD:
@@ -294,6 +333,10 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo, fecha_signa
 
     ticker_cfd = accion_a_cfd.get(ticker, ticker)
 
+    # Cierre real de la sesion de señal (si ya existe), solo para medir el error
+    cierre_real = (float(df_total['Close'].iloc[fecha_idx + 1])
+                   if fecha_idx + 1 < len(df_total) else None)
+
     return {
         "fecha": fecha_signal.strftime("%Y-%m-%d"),
         "grupo": grupo,
@@ -304,6 +347,9 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo, fecha_signa
         "entry_short": round(entry_short, 5),
         "tp_short": round(tp_short, 5),
         "sl_short": round(sl_short, 5),
+        "_close_pred": close_pred,
+        "_close_hoy": float(last_row['Close']),
+        "_cierre_real": cierre_real,
     }
 
 # =====================================================
@@ -320,8 +366,6 @@ def fila_a_addpred(f):
 # =====================================================
 # MAIN
 # =====================================================
-
-import time
 
 CACHE_HORAS = 12      # si el cache tiene menos horas, no se vuelve a llamar a Yahoo
 REINTENTOS = 4
@@ -378,7 +422,7 @@ for grupo, lista in TICKERS.items():
                 print("Sin datos:", ticker)
                 continue
 
-            data = add_indicators(data)
+            data = add_indicators(data, args.modelo)
             data.dropna(inplace=True)
 
             fechas_datos = pd.DatetimeIndex(
@@ -408,7 +452,7 @@ for grupo, lista in TICKERS.items():
             for n, (i, fs) in enumerate(pendientes, start=1):
                 print(f"  [{n}/{len(pendientes)}] datos hasta {fechas_datos[i].date()} -> señal {fs.date()}")
 
-                fila = calcular_prediccion_en_fecha(data, i, ticker, grupo, fs)
+                fila = calcular_prediccion_en_fecha(data, i, ticker, grupo, fs, args.modelo)
 
                 if fila:
                     resultados.append(fila)
@@ -431,10 +475,31 @@ orden_tickers = [accion_a_cfd.get(t, t) for lista in TICKERS.values() for t in l
 df_resultados["_o"] = df_resultados["ticker"].map({t: k for k, t in enumerate(orden_tickers)})
 df_resultados = df_resultados.sort_values(["_o", "fecha"]).drop(columns="_o").reset_index(drop=True)
 
+# ---- Calidad de la prediccion frente a "manana cierra igual que hoy" ----
+ev = df_resultados.dropna(subset=["_cierre_real"])
+if len(ev) > 0:
+    err_modelo = ((ev["_close_pred"] - ev["_cierre_real"]).abs() / ev["_cierre_real"]).mean() * 100
+    err_ingenuo = ((ev["_close_hoy"] - ev["_cierre_real"]).abs() / ev["_cierre_real"]).mean() * 100
+    print("\n===================================")
+    print(f"Error medio del cierre previsto ({len(ev)} dias):")
+    print(f"  Modelo '{args.modelo}':           {err_modelo:.2f}%")
+    print(f"  Ingenuo (manana = hoy):  {err_ingenuo:.2f}%")
+    print("  Si el modelo no mejora al ingenuo, no esta prediciendo nada util.")
+
+cols_publicas = [c for c in df_resultados.columns if not c.startswith("_")]
+df_resultados = df_resultados[cols_publicas]
+
 lineas = [fila_a_addpred(f) for f in df_resultados.to_dict("records")]
 
 with open(args.salida, "w", encoding="utf-8") as fh:
     fh.write("\n".join(lineas) + "\n")
+
+# Bloque listo para pegar al final del EA, sustituyendo el anterior
+archivo_bloque = f"bloque_CargarPredicciones_{args.modelo}.txt"
+with open(archivo_bloque, "w", encoding="utf-8") as fh:
+    fh.write("void CargarPredicciones()\n{\n   PCOUNT = 0;\n\n")
+    fh.write("\n".join(lineas) + "\n")
+    fh.write("}\n")
 
 if args.csv or not modo_rango:
     df_resultados.to_csv("predicciones.csv", index=False)
@@ -442,8 +507,7 @@ if args.csv or not modo_rango:
 print("\n===================================")
 print("Total señales:", len(lineas))
 print("Archivo AddPred:", args.salida)
+print("Bloque para el EA:", archivo_bloque)
 if args.csv or not modo_rango:
     print("CSV: predicciones.csv")
 print("===================================\n")
-
-print("\n".join(lineas))
