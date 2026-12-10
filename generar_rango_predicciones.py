@@ -138,7 +138,7 @@ parser.add_argument("--desde", default=FECHA_DESDE, help="Fecha de señal inicia
 parser.add_argument("--hasta", default=FECHA_HASTA, help="Fecha de señal final YYYY-MM-DD")
 parser.add_argument("--tickers", default=None, help="Lista separada por comas (ej: AMD,AAPL). Sustituye a TICKERS")
 parser.add_argument("--salida", default=None, help="Archivo con las lineas AddPred")
-parser.add_argument("--csv", action="store_true", help="Escribe tambien predicciones.csv")
+parser.add_argument("--csv", action="store_true", help="(Sin efecto: predicciones.csv lo gestiona otra tarea)")
 args, _ = parser.parse_known_args()  # parse_known_args: ignora los argumentos internos de Jupyter
 
 if args.salida is None:
@@ -489,25 +489,58 @@ if len(ev) > 0:
 cols_publicas = [c for c in df_resultados.columns if not c.startswith("_")]
 df_resultados = df_resultados[cols_publicas]
 
-lineas = [fila_a_addpred(f) for f in df_resultados.to_dict("records")]
+# ---- Que se escribe ----
+# predicciones.csv NO se toca nunca (lo gestiona otra tarea).
+# - Modo rango (--desde/--hasta): se escriben exactamente las fechas del rango,
+#   que ya son todas las del periodo. No se mezcla con ejecuciones anteriores.
+# - Modo diario (sin rango): solo se calcula el ultimo dia, asi que se acumula
+#   en un historico propio para no perder los dias anteriores.
+RUTA_HIST = f"historico_predicciones_{args.modelo}.csv"
+mapa_orden = {t: k for k, t in enumerate(orden_tickers)}
+
+if modo_rango:
+    df_total = df_resultados.copy()
+else:
+    if os.path.exists(RUTA_HIST):
+        try:
+            df_hist = pd.read_csv(RUTA_HIST)
+        except Exception:
+            df_hist = pd.DataFrame(columns=cols_publicas)
+    else:
+        df_hist = pd.DataFrame(columns=cols_publicas)
+
+    df_total = pd.concat([df_hist, df_resultados], ignore_index=True)
+    df_total["fecha"] = pd.to_datetime(df_total["fecha"]).dt.strftime("%Y-%m-%d")
+    df_total = df_total.drop_duplicates(subset=["fecha", "ticker"], keep="last")
+
+# Orden: por ticker (en el orden configurado; los que ya no esten configurados, al final) y por fecha
+df_total["_o"] = df_total["ticker"].map(mapa_orden).fillna(len(mapa_orden))
+df_total = df_total.sort_values(["_o", "ticker", "fecha"]).drop(columns="_o").reset_index(drop=True)
+
+if not modo_rango:
+    df_total.to_csv(RUTA_HIST, index=False)
+
+lineas = [fila_a_addpred(f) for f in df_total.to_dict("records")]
 
 with open(args.salida, "w", encoding="utf-8") as fh:
     fh.write("\n".join(lineas) + "\n")
 
 # Bloque listo para pegar al final del EA, sustituyendo el anterior
 archivo_bloque = f"bloque_CargarPredicciones_{args.modelo}.txt"
+bloque = "void CargarPredicciones()\n{\n   PCOUNT = 0;\n\n" + "\n".join(lineas) + "\n}\n"
 with open(archivo_bloque, "w", encoding="utf-8") as fh:
-    fh.write("void CargarPredicciones()\n{\n   PCOUNT = 0;\n\n")
-    fh.write("\n".join(lineas) + "\n")
-    fh.write("}\n")
+    fh.write(bloque)
 
-if args.csv or not modo_rango:
-    df_resultados.to_csv("predicciones.csv", index=False)
+# ---- Print de todo para poder copiarlo ----
+print("\n=================== BLOQUE PARA EL EA (copiar desde aqui) ===================")
+print(bloque)
+print("=================== FIN BLOQUE ===================")
 
 print("\n===================================")
-print("Total señales:", len(lineas))
+print("Señales calculadas en esta ejecucion:", len(df_resultados))
+print("Total señales guardadas:", len(lineas))
 print("Archivo AddPred:", args.salida)
 print("Bloque para el EA:", archivo_bloque)
-if args.csv or not modo_rango:
-    print("CSV: predicciones.csv")
+if not modo_rango:
+    print("Historico:", RUTA_HIST)
 print("===================================\n")
