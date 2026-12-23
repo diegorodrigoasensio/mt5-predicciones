@@ -1,55 +1,24 @@
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestRegressor
-import yfinance as yf
-import ta
-import pandas_market_calendars as mcal
 import os
+import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pandas_market_calendars as mcal
+import ta
+import yfinance as yf
+from sklearn.ensemble import RandomForestRegressor
 
 nyse = mcal.get_calendar('NYSE')
 
 # =====================================================
 # CONFIGURACION
 # =====================================================
-from datetime import datetime
-from zoneinfo import ZoneInfo
-import sys
 
-# Hora de Nueva York
-ahora_ny = datetime.now(ZoneInfo("America/New_York"))
+CSV_PATH = "predicciones.csv"
 
-# Lunes=0 ... Viernes=4
-es_dia_laborable = ahora_ny.weekday() < 5
-
-# Mercado regular USA: 09:30 - 16:00
-mercado_abierto = (
-    es_dia_laborable and
-    (
-        (ahora_ny.hour > 9 or (ahora_ny.hour == 9 and ahora_ny.minute >= 30))
-        and
-        ahora_ny.hour < 16
-    )
-)
-
-csv_vacio = False
-
-if os.path.exists("predicciones.csv"):
-    try:
-        df_csv = pd.read_csv("predicciones.csv")
-        csv_vacio = df_csv.empty
-    except Exception:
-        csv_vacio = True
-else:
-    csv_vacio = True
-
-if mercado_abierto and not csv_vacio:
-    print("Mercado USA abierto. No se actualiza el CSV.")
-    sys.exit(0)
-
-if mercado_abierto and csv_vacio:
-    print("Mercado abierto, pero el CSV está vacío. Se regenerará.")
 TICKERS = {
-    "tecnologicas": ['TSM', 'AAPL','NVDA','TSLA','AMD']
+    "tecnologicas": ['TSM', 'AAPL', 'NVDA', 'TSLA', 'AMD']
 }
 
 ATR_SL_MULT = 1.2
@@ -86,6 +55,40 @@ accion_a_cfd = {
 }
 
 # =====================================================
+# COMPROBACION DE MERCADO Y CSV
+# =====================================================
+
+# Hora de Nueva York
+ahora_ny = datetime.now(ZoneInfo("America/New_York"))
+hoy_ny = ahora_ny.date()
+
+# Horario real de hoy en NYSE (tiene en cuenta festivos y medias sesiones)
+sesion_hoy = nyse.schedule(start_date=hoy_ny, end_date=hoy_ny)
+
+mercado_abierto = (
+    not sesion_hoy.empty and
+    sesion_hoy.iloc[0]["market_open"] <= pd.Timestamp(ahora_ny) < sesion_hoy.iloc[0]["market_close"]
+)
+
+# ¿El CSV ya tiene predicción para hoy?
+hay_prediccion_hoy = False
+
+if os.path.exists(CSV_PATH):
+    try:
+        df_csv = pd.read_csv(CSV_PATH)
+        fechas = pd.to_datetime(df_csv["fecha"], errors="coerce").dt.date
+        hay_prediccion_hoy = bool((fechas == hoy_ny).any())
+    except Exception as e:
+        print("No se ha podido leer el CSV:", e)
+
+if mercado_abierto and hay_prediccion_hoy:
+    print("Mercado USA abierto y ya hay predicción para hoy. No se actualiza el CSV.")
+    sys.exit(0)
+
+if mercado_abierto:
+    print("Mercado abierto, pero no hay predicción para hoy. Se generará.")
+
+# =====================================================
 # INDICADORES
 # =====================================================
 
@@ -117,6 +120,19 @@ def add_indicators(df):
     return df
 
 # =====================================================
+# SIGUIENTE SESION
+# =====================================================
+
+def siguiente_sesion(fecha):
+
+    schedule = nyse.schedule(
+        start_date=fecha,
+        end_date=fecha + pd.Timedelta(days=10)
+    )
+
+    return schedule.index[1]
+
+# =====================================================
 # PREDICCION
 # =====================================================
 
@@ -131,7 +147,7 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo):
     last_row = df.iloc[-1]
 
     X_pred = last_row.drop(
-        ['Open','High','Low','Close','Volume']
+        ['Open', 'High', 'Low', 'Close', 'Volume']
     ).to_frame().T
 
     # =================================================
@@ -145,7 +161,7 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo):
     dfc.dropna(inplace=True)
 
     X = dfc.drop(
-        ['Open','High','Low','Close','Volume','Target'],
+        ['Open', 'High', 'Low', 'Close', 'Volume', 'Target'],
         axis=1
     )
 
@@ -175,7 +191,7 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo):
     dfv.dropna(inplace=True)
 
     Xv = dfv.drop(
-        ['Open','High','Low','Close','Volume','Target'],
+        ['Open', 'High', 'Low', 'Close', 'Volume', 'Target'],
         axis=1
     )
 
@@ -252,13 +268,9 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo):
     )
 
     fecha_actual = df_total.index[fecha_idx].date()
-    
-    schedule = nyse.schedule(
-        start_date=fecha_actual,
-        end_date=fecha_actual + pd.Timedelta(days=10)
-    )
-    
-    fecha_signal = schedule.index[1].strftime("%Y-%m-%d")
+
+    fecha_signal = siguiente_sesion(fecha_actual).strftime("%Y-%m-%d")
+
     # =================================================
     # FILA CSV
     # =================================================
@@ -287,11 +299,12 @@ def calcular_prediccion_en_fecha(df_total, fecha_idx, ticker, grupo):
     return fila
 
 # =====================================================
-# =====================================================
 # MAIN
 # =====================================================
 
 resultados = []
+
+print("Ahora NY:", ahora_ny)
 
 for grupo, lista in TICKERS.items():
 
@@ -306,8 +319,6 @@ for grupo, lista in TICKERS.items():
                 start="2000-01-01"
             )
 
-            print("Ahora NY:", ahora_ny)
-
             if len(data) == 0:
 
                 print("Sin datos:", ticker)
@@ -317,34 +328,29 @@ for grupo, lista in TICKERS.items():
             print("Últimas 5 filas descargadas:")
             print(data.tail(5))
 
-            print("Último índice bruto:", data.index[-1])
             print("Última fecha descargada:", data.index[-1].date())
+
+            # Con el mercado abierto, la vela de hoy está a medias: se descarta
+            # para que la predicción salga con fecha de hoy
+            if mercado_abierto:
+                data = data[data.index.date < hoy_ny].copy()
 
             data = add_indicators(data)
 
             data.dropna(inplace=True)
 
+            if len(data) == 0:
+
+                print("Sin datos suficientes:", ticker)
+
+                continue
+
             i = len(data) - 1
 
-            print("i =", i)
-            print(
-                "Procesando:",
-                ticker,
-                data.index[i].date()
-            )
-
-            print("Fecha usada para predecir:", data.index[i])
             fecha_actual = data.index[i].date()
-            
-            schedule = nyse.schedule(
-                start_date=fecha_actual,
-                end_date=fecha_actual + pd.Timedelta(days=10)
-            )
-            
-            print(
-                "Fecha siguiente sesión NYSE:",
-                schedule.index[1]
-            )
+
+            print("Fecha usada para predecir:", fecha_actual)
+            print("Fecha siguiente sesión NYSE:", siguiente_sesion(fecha_actual).date())
 
             fila = calcular_prediccion_en_fecha(
                 data,
@@ -362,20 +368,18 @@ for grupo, lista in TICKERS.items():
             print("ERROR:", ticker, e)
 
 # =====================================================
-# DATAFRAME
-# =====================================================
-
-df_resultados = pd.DataFrame(resultados)
-
-# =====================================================
 # GUARDAR CSV
 # =====================================================
+
 if len(resultados) == 0:
     print("ERROR: No se ha podido generar ninguna predicción.")
     print("Se mantiene el CSV anterior.")
     sys.exit(1)
+
+df_resultados = pd.DataFrame(resultados)
+
 df_resultados.to_csv(
-    "predicciones.csv",
+    CSV_PATH,
     index=False
 )
 
